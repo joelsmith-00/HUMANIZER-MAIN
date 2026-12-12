@@ -1,10 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { BadgeCheck, Check, Crown, Infinity as InfinityIcon, Lock, ShieldCheck, Timer, X } from 'lucide-react'
 import { Button, Skeleton } from '../UI'
 import { readError } from '../../lib/download'
 import { refreshUsage, useToolUsage } from '../../lib/usage'
 
 const CHECKOUT_SRC = 'https://checkout.razorpay.com/v1/checkout.js'
+const SERVER_ERROR = 'Could not reach the Humanizer Pro server. It may be waking up (this can take up to a minute on the free plan). Please try again.'
 
 /* Razorpay's checkout script is loaded only when someone opens this page. */
 function loadCheckout() {
@@ -39,19 +40,44 @@ const PRO_POINTS = ['Every tool, as often as you like', 'No waiting, ever', 'PDF
 
 export default function ProPlanTool({ apiFetch, onError, onSuccess }) {
   const usage = useToolUsage()
+  const onErrorRef = useRef(onError)
+  onErrorRef.current = onError
   const [config, setConfig] = useState(null)
   const [busy, setBusy] = useState(false)
   const [paid, setPaid] = useState(null)
   const [selectedPlanId, setSelectedPlanId] = useState('pro_30')
+  const [reloadCount, setReloadCount] = useState(0)
+  const [timedOut, setTimedOut] = useState(false)
 
   useEffect(() => {
     let alive = true
     apiFetch('/api/billing/config')
-      .then((response) => (response.ok ? response.json() : { enabled: false }))
+      .then((response) => {
+        if (!response.ok) throw new Error(SERVER_ERROR)
+        return response.json()
+      })
       .then((payload) => { if (alive) setConfig(payload) })
-      .catch(() => { if (alive) setConfig({ enabled: false }) })
+      .catch(() => {
+        if (alive) {
+          setConfig(null)
+          onErrorRef.current?.(SERVER_ERROR)
+        }
+      })
     return () => { alive = false }
-  }, [apiFetch])
+  }, [apiFetch, reloadCount])
+
+  useEffect(() => {
+    setTimedOut(false)
+    const timer = window.setTimeout(() => setTimedOut(true), 20000)
+    return () => window.clearTimeout(timer)
+  }, [reloadCount])
+
+  function retry() {
+    setConfig(null)
+    setTimedOut(false)
+    setReloadCount((count) => count + 1)
+    refreshUsage()
+  }
 
   async function pay() {
     setBusy(true)
@@ -105,7 +131,17 @@ export default function ProPlanTool({ apiFetch, onError, onSuccess }) {
     }
   }
 
-  if (!config || !usage) return <div className="space-y-3"><Skeleton className="h-8 w-1/2" /><Skeleton className="h-56 w-full" /></div>
+  if (!config || !usage) {
+    if (timedOut) {
+      return (
+        <div className="rounded-control border border-line bg-background/40 p-5">
+          <p className="text-sm leading-6 text-muted">{SERVER_ERROR}</p>
+          <Button className="mt-4" onClick={retry} variant="secondary">Try again</Button>
+        </div>
+      )
+    }
+    return <div className="space-y-3"><Skeleton className="h-8 w-1/2" /><Skeleton className="h-56 w-full" /></div>
+  }
 
   const isPro = usage.plan === 'pro'
   const until = paid?.pro_until || usage.pro_until
