@@ -1,0 +1,63 @@
+services:
+  - type: web
+    name: humanizer-pro
+    runtime: python
+    plan: free
+    buildCommand: pip install -r backend/requirements.txt
+    startCommand: cd backend && uvicorn main:app --host 0.0.0.0 --port $PORT
+    # PDF export needs LibreOffice. The Python runtime cannot install it; if PDF downloads fail,
+    # switch this service to Docker (runtime: docker, rootDir: backend) to use backend/Dockerfile.
+    healthCheckPath: /api/health
+    envVars:
+      # Set real keys in Render Dashboard > Environment; never commit them.
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: OPENROUTER_MODEL
+        sync: false
+      # Provider order per task. Only providers with a key are useful; list the ones you configured.
+      - key: REWRITE_PROVIDERS
+        value: groq,openrouter,gemini
+      - key: SCORING_PROVIDERS
+        value: gemini,groq
+      # Per-user limits on AI-backed endpoints. 0 disables a limit.
+      - key: RATE_LIMIT_PER_MINUTE
+        value: "20"
+      - key: RATE_LIMIT_PER_DAY
+        value: "300"
+      # Each tool can be used this many times per user per window (admins are exempt). 0 disables it.
+      - key: TOOL_LIMIT_PER_HOUR
+        value: "3"
+      - key: TOOL_LIMIT_WINDOW_SECONDS
+        value: "3600"
+      # Razorpay (see RAZORPAY_SETUP.md). Set the keys in Render Dashboard > Environment.
+      - key: RAZORPAY_KEY_ID
+        sync: false
+      - key: RAZORPAY_KEY_SECRET
+        sync: false
+      - key: RAZORPAY_WEBHOOK_SECRET
+        sync: false
+      - key: PRO_PRICE_INR
+        value: "99"
+      - key: PRO_PLAN_DAYS
+        value: "30"
+      # Set this to the deployed Vercel origin in Render Dashboard > Environment.
+      - key: ALLOWED_ORIGINS
+        sync: false
+      # Copy both values from Supabase Project Settings > API into Render Environment.
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      # Server-side only secret for document history Storage writes. NEVER expose this to the frontend.
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      # Emails allowed to open the Admin tab (comma-separated).
+      - key: ADMIN_EMAILS
+        value: js96292006@gmail.com
+      # Optional: contact email for Crossref lookups (citation helper and reference check).
+      - key: CROSSREF_MAILTO
+        sync: false

@@ -1,0 +1,13 @@
+fastapi
+uvicorn[standard]
+python-docx
+pdfplumber
+pymupdf==2.1
+python-multipart
+google-genai
+python-dotenv
+textstat
+reportlab
+supabase
+httpx
+python-pptx

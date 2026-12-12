@@ -1,0 +1,157 @@
+import { useEffect, useState } from 'react'
+import { BadgeCheck, Check, Crown, Infinity as InfinityIcon, Lock, ShieldCheck, Timer, X } from 'lucide-react'
+import { Button, Skeleton } from '../UI'
+import { readError } from '../../lib/download'
+import { refreshUsage, useToolUsage } from '../../lib/usage'
+
+const CHECKOUT_SRC = 'https://checkout.razorpay.com/v1/checkout.js'
+
+/* Razorpay's checkout script is loaded only when someone opens this page. */
+function loadCheckout() {
+  if (window.Razorpay) return Promise.resolve(true)
+  return new Promise((resolve) => {
+    const existing = document.querySelector(`script[src="${CHECKOUT_SRC}"]`)
+    const script = existing || document.createElement('script')
+    script.addEventListener('load', () => resolve(Boolean(window.Razorpay)))
+    script.addEventListener('error', () => resolve(false))
+    if (!existing) {
+      script.src = CHECKOUT_SRC
+      script.async = true
+      document.body.appendChild(script)
+    }
+  })
+}
+
+function dateText(value) {
+  if (!value) return ''
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? '' : date.toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric' })
+}
+
+function periodText(days) {
+  if (days % 365 === 0) return days === 365 ? 'year' : `${days / 365} years`
+  if (days % 30 === 0) return days === 30 ? 'month' : `${days / 30} months`
+  return `${days} days`
+}
+
+const FREE_POINTS = [[true, 'Every tool'], [true, 'PDF Tools'], [false, '3 uses of each tool per hour'], [false, 'Wait up to an hour after the limit']]
+const PRO_POINTS = ['Every tool, as often as you like', 'No waiting, ever', 'PDF Tools without limits', 'Pay with UPI, card, netbanking or wallet']
+
+export default function ProPlanTool({ apiFetch, onError, onSuccess }) {
+  const usage = useToolUsage()
+  const [config, setConfig] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const [paid, setPaid] = useState(null)
+
+  useEffect(() => {
+    let alive = true
+    apiFetch('/api/billing/config')
+      .then((response) => (response.ok ? response.json() : { enabled: false }))
+      .then((payload) => { if (alive) setConfig(payload) })
+      .catch(() => { if (alive) setConfig({ enabled: false }) })
+    return () => { alive = false }
+  }, [apiFetch])
+
+  async function pay() {
+    setBusy(true)
+    try {
+      const [ready, response] = await Promise.all([loadCheckout(), apiFetch('/api/billing/order', { method: 'POST' })])
+      if (!response.ok) throw new Error(await readError(response, 'Could not start the payment'))
+      if (!ready) throw new Error('Razorpay could not load. Check your internet connection or turn off an ad blocker, then try again.')
+      const order = await response.json()
+      const checkout = new window.Razorpay({
+        key: order.key_id,
+        order_id: order.order_id,
+        amount: order.amount,
+        currency: order.currency,
+        name: 'Humanizer Pro',
+        description: `Pro plan · ${periodText(order.days)}`,
+        prefill: { name: order.name || '', email: order.email || '' },
+        notes: { plan: 'pro' },
+        theme: { color: '#bef080' },
+        handler: async (result) => {
+          setBusy(true)
+          try {
+            const confirm = await apiFetch('/api/billing/verify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(result) })
+            if (!confirm.ok) throw new Error(await readError(confirm, 'The payment could not be confirmed'))
+            const body = await confirm.json()
+            setPaid(body)
+            await refreshUsage()
+            onSuccess?.('Payment received. You are on Pro now: no hourly limit.')
+          } catch (confirmError) {
+            onError?.(`${confirmError.message} Payment id: ${result.razorpay_payment_id}`)
+          } finally {
+            setBusy(false)
+          }
+        },
+        modal: { ondismiss: () => setBusy(false) },
+      })
+      checkout.on('payment.failed', (event) => {
+        onError?.(event?.error?.description || 'The payment failed. No money was taken; please try again.')
+        setBusy(false)
+      })
+      checkout.open()
+    } catch (payError) {
+      onError?.(payError.message)
+      setBusy(false)
+    }
+  }
+
+  if (!config || !usage) return <div className="space-y-3"><Skeleton className="h-8 w-1/2" /><Skeleton className="h-56 w-full" /></div>
+
+  const isPro = usage.plan === 'pro'
+  const until = paid?.pro_until || usage.pro_until
+  const price = config.price_inr ?? 99
+  const period = periodText(config.days ?? 30)
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h2 className="flex items-center gap-2 font-display text-xl font-semibold text-copy"><Crown className="text-accent" size={20} />Humanizer Pro</h2>
+        <p className="mt-1.5 max-w-2xl text-sm leading-6 text-muted">Use every tool as often as you like. Free accounts can use each tool 3 times an hour.</p>
+      </div>
+
+      {isPro && (
+        <div className="pro-status">
+          <BadgeCheck className="shrink-0 text-accent" size={22} />
+          <div className="min-w-0 flex-1">
+            <p className="font-semibold text-copy">You are on Pro.</p>
+            <p className="text-sm text-muted">{until ? `Your Pro plan is active until ${dateText(until)}. Paying again adds another ${period}.` : usage.is_admin ? 'Admins never have a limit.' : 'Your admin gave you Pro with no end date.'}</p>
+          </div>
+        </div>
+      )}
+
+      <div className="pro-plans">
+        <div className="pro-card">
+          <p className="text-sm font-semibold text-muted">Free</p>
+          <p className="mt-2 font-display text-3xl font-bold text-copy">₹0</p>
+          <ul className="mt-5 space-y-2.5 text-sm">
+            {FREE_POINTS.map(([good, text]) => <li className="flex items-center gap-2.5 text-muted" key={text}>{good ? <Check className="text-success" size={15} /> : <Timer className="text-warning" size={15} />}{text}</li>)}
+          </ul>
+          {!isPro && <p className="mt-6 text-xs text-subtle">Your current plan</p>}
+        </div>
+
+        <div className="pro-card pro-card-featured">
+          <span className="pro-card-ribbon">Unlimited</span>
+          <p className="flex items-center gap-1.5 text-sm font-semibold text-accent"><Crown size={14} />Pro</p>
+          <p className="mt-2 font-display text-3xl font-bold text-copy">₹{price}<span className="ml-1 text-sm font-medium text-muted">/ {period}</span></p>
+          <ul className="mt-5 space-y-2.5 text-sm">
+            {PRO_POINTS.map((text) => <li className="flex items-center gap-2.5 text-copy" key={text}><InfinityIcon className="text-accent" size={15} />{text}</li>)}
+          </ul>
+          <div className="mt-6">
+            {config.enabled ? (
+              <Button className="w-full" disabled={usage.is_admin || (isPro && !until)} loading={busy} onClick={pay} variant="primary">
+                <Lock size={15} />{isPro && until ? `Add another ${period} · ₹${price}` : `Pay ₹${price} with Razorpay`}
+              </Button>
+            ) : (
+              <p className="flex items-start gap-2 rounded-control border border-line bg-background/40 p-3 text-xs leading-5 text-muted"><X className="mt-0.5 shrink-0 text-subtle" size={14} />Online payment is not switched on yet. Ask your admin to give you Pro.</p>
+            )}
+            {config.enabled && config.test_mode && <p className="mt-2 text-center text-[11px] text-warning">Test mode: no real money is taken.</p>}
+          </div>
+        </div>
+      </div>
+
+      <p className="flex items-center gap-2 text-xs text-subtle"><ShieldCheck className="text-accent" size={14} />Payments are handled by Razorpay. Humanizer Pro never sees or stores your card or UPI details. Pro is one-time per {period}; it does not renew by itself.</p>
+    </div>
+  )
+}
