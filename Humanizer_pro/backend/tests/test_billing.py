@@ -76,15 +76,27 @@ class BillingHelperTests(unittest.TestCase):
         self.assertIsNone(store.until("u"))
 
     def test_public_config_hides_secrets(self):
-        with mock.patch.dict(os.environ, {"RAZORPAY_KEY_ID": KEY_ID, "RAZORPAY_KEY_SECRET": KEY_SECRET, "RAZORPAY_WEBHOOK_SECRET": WEBHOOK_SECRET, "PRO_PRICE_INR": "149", "PRO_PLAN_DAYS": "90"}):
+        with mock.patch.dict(os.environ, {"RAZORPAY_KEY_ID": KEY_ID, "RAZORPAY_KEY_SECRET": KEY_SECRET, "RAZORPAY_WEBHOOK_SECRET": WEBHOOK_SECRET}):
             config = billing.public_config()
-        self.assertEqual(config, {"enabled": True, "key_id": KEY_ID, "test_mode": True, "price_inr": 149, "days": 90, "currency": "INR"})
+        self.assertEqual(config, {
+            "enabled": True,
+            "key_id": KEY_ID,
+            "test_mode": True,
+            "price_inr": 100,
+            "days": 30,
+            "currency": "INR",
+            "plans": [
+                {"id": "pro_10", "days": 10, "price_inr": 30, "label": "10 days"},
+                {"id": "pro_20", "days": 20, "price_inr": 60, "label": "20 days"},
+                {"id": "pro_30", "days": 30, "price_inr": 100, "label": "30 days"},
+            ],
+        })
         self.assertNotIn(KEY_SECRET, json.dumps(config))
 
 
 class BillingApiTests(unittest.TestCase):
     def setUp(self):
-        self.env = mock.patch.dict(os.environ, {"RAZORPAY_KEY_ID": KEY_ID, "RAZORPAY_KEY_SECRET": KEY_SECRET, "RAZORPAY_WEBHOOK_SECRET": WEBHOOK_SECRET, "PRO_PRICE_INR": "99", "PRO_PLAN_DAYS": "30", "ADMIN_EMAILS": "admin@college.edu"})
+        self.env = mock.patch.dict(os.environ, {"RAZORPAY_KEY_ID": KEY_ID, "RAZORPAY_KEY_SECRET": KEY_SECRET, "RAZORPAY_WEBHOOK_SECRET": WEBHOOK_SECRET, "ADMIN_EMAILS": "admin@college.edu"})
         self.env.start()
         for key in ("SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY"):
             os.environ.pop(key, None)
@@ -106,19 +118,39 @@ class BillingApiTests(unittest.TestCase):
     def as_user(self, user):
         main.app.dependency_overrides[main.get_current_user] = lambda: user
 
-    def pay(self, payment_id="pay_1"):
-        order = self.client.post("/api/billing/order").json()
+    def pay(self, payment_id="pay_1", plan_id="pro_30"):
+        order = self.client.post("/api/billing/order", json={"plan_id": plan_id}).json()
         return order, {"razorpay_order_id": order["order_id"], "razorpay_payment_id": payment_id, "razorpay_signature": sign(f"{order['order_id']}|{payment_id}", KEY_SECRET)}
 
     def test_config_and_order(self):
         config = self.client.get("/api/billing/config").json()
         self.assertTrue(config["enabled"])
-        self.assertEqual(config["price_inr"], 99)
+        self.assertEqual(config["price_inr"], 100)
+        self.assertEqual(config["days"], 30)
+        self.assertEqual(config["plans"], [
+            {"id": "pro_10", "days": 10, "price_inr": 30, "label": "10 days"},
+            {"id": "pro_20", "days": 20, "price_inr": 60, "label": "20 days"},
+            {"id": "pro_30", "days": 30, "price_inr": 100, "label": "30 days"},
+        ])
+        for plan_id, amount in (("pro_10", 3000), ("pro_20", 6000), ("pro_30", 10000)):
+            order = self.client.post("/api/billing/order", json={"plan_id": plan_id}).json()
+            self.assertEqual(order["amount"], amount)
+            self.assertEqual(order["key_id"], KEY_ID)
+            self.assertEqual(self.razorpay.orders[order["order_id"]]["notes"]["user_id"], "student-1")
+            self.assertEqual(self.razorpay.orders[order["order_id"]]["notes"]["plan"], plan_id)
+            self.assertNotIn(KEY_SECRET, json.dumps(order))
+
+    def test_unknown_plan_is_refused(self):
+        response = self.client.post("/api/billing/order", json={"plan_id": "unknown"})
+        self.assertEqual(response.status_code, 400)
+
+    def test_missing_plan_defaults_to_30_days(self):
+        order = self.client.post("/api/billing/order", json={}).json()
+        self.assertEqual(order["amount"], 10000)
+        self.assertEqual(order["days"], 30)
         order = self.client.post("/api/billing/order").json()
-        self.assertEqual(order["amount"], 9900)
-        self.assertEqual(order["key_id"], KEY_ID)
-        self.assertEqual(self.razorpay.orders[order["order_id"]]["notes"]["user_id"], "student-1")
-        self.assertNotIn(KEY_SECRET, json.dumps(order))
+        self.assertEqual(order["amount"], 10000)
+        self.assertEqual(order["days"], 30)
 
     def test_paying_gives_pro_for_30_days_and_removes_limit(self):
         _, confirmation = self.pay()
@@ -130,6 +162,15 @@ class BillingApiTests(unittest.TestCase):
         self.assertEqual(usage["plan"], "pro")
         self.assertTrue(usage["unlimited"])
         self.assertEqual(to_timestamp(usage["pro_until"]), until)
+
+    def test_each_plan_grants_the_right_days(self):
+        for index, (plan_id, days) in enumerate((("pro_10", 10), ("pro_20", 20), ("pro_30", 30)), 1):
+            self.as_user({"id": f"student-{index}", "email": f"s{index}@college.edu", "name": "Student"})
+            _, confirmation = self.pay(f"pay_{index}", plan_id)
+            response = self.client.post("/api/billing/verify", json=confirmation)
+            self.assertEqual(response.status_code, 200, response.text)
+            until = to_timestamp(response.json()["pro_until"])
+            self.assertAlmostEqual(until, time.time() + days * DAY, delta=60)
 
     def test_same_payment_is_applied_once_and_second_payment_adds_time(self):
         _, confirmation = self.pay("pay_1")
@@ -147,6 +188,13 @@ class BillingApiTests(unittest.TestCase):
         self.as_user({"id": "student-2", "email": "s2@college.edu"})
         self.assertEqual(self.client.post("/api/billing/verify", json=confirmation).status_code, 403)
         self.assertEqual(plans.get("student-2"), "free")
+        self.assertEqual(plans.get("student-1"), "free")
+
+    def test_mismatched_paid_amount_is_refused(self):
+        order, confirmation = self.pay("pay_mismatch", "pro_20")
+        self.razorpay.orders[order["order_id"]]["amount"] = 3000
+        response = self.client.post("/api/billing/verify", json=confirmation)
+        self.assertEqual(response.status_code, 400)
         self.assertEqual(plans.get("student-1"), "free")
 
     def test_not_configured(self):
@@ -169,7 +217,7 @@ class BillingApiTests(unittest.TestCase):
 
     def test_webhook_gives_pro_once(self):
         order = self.client.post("/api/billing/order").json()
-        event = {"event": "payment.captured", "payload": {"payment": {"entity": {"id": "pay_w", "order_id": order["order_id"], "amount": 9900, "notes": {}}}}}
+        event = {"event": "payment.captured", "payload": {"payment": {"entity": {"id": "pay_w", "order_id": order["order_id"], "amount": 10000, "notes": {}}}}}
         body = json.dumps(event).encode()
         self.assertEqual(self.client.post("/api/billing/webhook", content=body, headers={"X-Razorpay-Signature": "bad"}).status_code, 400)
         ok = self.client.post("/api/billing/webhook", content=body, headers={"X-Razorpay-Signature": sign(body, WEBHOOK_SECRET)})
@@ -181,7 +229,7 @@ class BillingApiTests(unittest.TestCase):
         self.assertEqual(self.client.post("/api/billing/webhook", content=ignored, headers={"X-Razorpay-Signature": sign(ignored, WEBHOOK_SECRET)}).json(), {"status": "ignored"})
         self.as_user({"id": "admin", "email": "admin@college.edu"})
         listed = self.client.get("/api/admin/payments").json()["payments"]
-        self.assertEqual([(row["payment_id"], row["amount_inr"]) for row in listed], [("pay_w", 99.0)])
+        self.assertEqual([(row["payment_id"], row["amount_inr"]) for row in listed], [("pay_w", 100.0)])
 
     def test_admin_given_pro_keeps_no_end_date(self):
         self.as_user({"id": "admin", "email": "admin@college.edu"})

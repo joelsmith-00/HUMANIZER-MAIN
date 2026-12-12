@@ -31,20 +31,18 @@ import httpx
 from job_store import RecordStore
 
 API_BASE = "https://api.razorpay.com/v1"
+PLANS = (
+    {"id": "pro_10", "days": 10, "price_inr": 30, "label": "10 days"},
+    {"id": "pro_20", "days": 20, "price_inr": 60, "label": "20 days"},
+    {"id": "pro_30", "days": 30, "price_inr": 100, "label": "30 days"},
+)
+PLAN_BY_ID = {plan["id"]: plan for plan in PLANS}
 
 
 class BillingError(Exception):
     def __init__(self, message: str, status_code: int = 400) -> None:
         super().__init__(message)
         self.status_code = status_code
-
-
-def _int_env(name: str, default: int, low: int, high: int) -> int:
-    try:
-        value = int(os.getenv(name, str(default)))
-    except ValueError:
-        return default
-    return max(low, min(high, value))
 
 
 def settings() -> dict[str, Any]:
@@ -56,8 +54,8 @@ def settings() -> dict[str, Any]:
         "webhook_secret": (os.getenv("RAZORPAY_WEBHOOK_SECRET") or "").strip(),
         "enabled": bool(key_id and key_secret),
         "test_mode": key_id.startswith("rzp_test_"),
-        "price_inr": _int_env("PRO_PRICE_INR", 99, 1, 100000),
-        "days": _int_env("PRO_PLAN_DAYS", 30, 1, 3660),
+        "price_inr": PLAN_BY_ID["pro_30"]["price_inr"],
+        "days": PLAN_BY_ID["pro_30"]["days"],
         "currency": "INR",
     }
 
@@ -65,7 +63,16 @@ def settings() -> dict[str, Any]:
 def public_config() -> dict[str, Any]:
     """What the browser may see: never the secrets."""
     config = settings()
-    return {key: config[key] for key in ("enabled", "key_id", "test_mode", "price_inr", "days", "currency")}
+    public = {key: config[key] for key in ("enabled", "key_id", "test_mode", "price_inr", "days", "currency")}
+    public["plans"] = [dict(plan) for plan in PLANS]
+    return public
+
+
+def plan_for_id(plan_id: str) -> dict[str, Any]:
+    plan = PLAN_BY_ID.get(plan_id)
+    if plan is None:
+        raise BillingError("Unknown Pro plan.", 400)
+    return dict(plan)
 
 
 def _client(config: dict[str, Any], client: httpx.Client | None) -> httpx.Client:
@@ -93,25 +100,26 @@ def _call(method: str, path: str, config: dict[str, Any], client: httpx.Client |
     return response.json()
 
 
-def create_order(user_id: str, client: httpx.Client | None = None) -> dict[str, Any]:
+def create_order(user_id: str, plan_id: str = "pro_30", client: httpx.Client | None = None) -> dict[str, Any]:
     config = settings()
+    plan = plan_for_id(plan_id)
     if not config["enabled"]:
         raise BillingError("Payments are not set up on this server yet.", 503)
-    amount = config["price_inr"] * 100  # Razorpay amounts are in paise
+    amount = plan["price_inr"] * 100  # Razorpay amounts are in paise
     receipt = f"pro-{user_id[:12]}-{int(time.time())}"[:40]
     order = _call("POST", "/orders", config, client, json={
         "amount": amount,
         "currency": config["currency"],
         "receipt": receipt,
-        "notes": {"user_id": user_id, "plan": "pro", "days": str(config["days"])},
+        "notes": {"user_id": user_id, "plan": plan_id, "days": str(plan["days"])},
     })
     return {
         "order_id": order["id"],
         "amount": order.get("amount", amount),
         "currency": order.get("currency", config["currency"]),
         "key_id": config["key_id"],
-        "price_inr": config["price_inr"],
-        "days": config["days"],
+        "price_inr": plan["price_inr"],
+        "days": plan["days"],
     }
 
 

@@ -3055,10 +3055,9 @@ def _supabase_admin_or_none() -> Client | None:
     return _get_supabase_admin_client(supabase_url, service_role_key)
 
 
-def _grant_paid_pro(user_id: str, payment_id: str, order_id: str, amount: int | None) -> str | None:
+def _grant_paid_pro(user_id: str, payment_id: str, order_id: str, amount: int | None, days: int) -> str | None:
     """Add one paid Pro period to the user. Each payment is applied once. Returns the new end date (ISO), or None when
     the user already has Pro with no end date (given by an admin)."""
-    days = billing.settings()["days"]
     now = time.time()
     if not payment_log.claim(payment_id, {"user_id": user_id, "order_id": order_id, "amount": amount, "days": days}):
         until = plan_store.until(user_id)
@@ -3099,10 +3098,18 @@ def billing_config() -> dict[str, Any]:
     return billing.public_config()
 
 
+class BillingOrderRequest(BaseModel):
+    plan_id: str = "pro_30"
+
+
 @app.post("/api/billing/order")
-def billing_order(current_user: dict[str, str | None] = Depends(get_current_user)) -> dict[str, Any]:
+def billing_order(
+    request: BillingOrderRequest | None = Body(default=None),
+    current_user: dict[str, str | None] = Depends(get_current_user),
+) -> dict[str, Any]:
     try:
-        order = billing.create_order(str(current_user["id"]))
+        plan_id = request.plan_id if request else "pro_30"
+        order = billing.create_order(str(current_user["id"]), plan_id)
     except BillingError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     order["name"] = current_user.get("name") or ""
@@ -3114,6 +3121,19 @@ class PaymentConfirmation(BaseModel):
     razorpay_order_id: str
     razorpay_payment_id: str
     razorpay_signature: str
+
+
+def _plan_from_order(order: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    plan_id = str((order.get("notes") or {}).get("plan") or "")
+    try:
+        plan = billing.plan_for_id(plan_id)
+    except BillingError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    amount_paid = order.get("amount_paid")
+    amount = amount_paid if amount_paid is not None else order.get("amount")
+    if amount != plan["price_inr"] * 100:
+        raise HTTPException(status_code=400, detail="The order amount does not match the selected Pro plan.")
+    return plan, int(amount)
 
 
 @app.post("/api/billing/verify")
@@ -3130,8 +3150,9 @@ def billing_verify(payment: PaymentConfirmation, current_user: dict[str, str | N
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     if str((order.get("notes") or {}).get("user_id") or "") != user_id:
         raise HTTPException(status_code=403, detail="This payment belongs to a different account.")
+    plan, amount = _plan_from_order(order)
     try:
-        until = _grant_paid_pro(user_id, payment.razorpay_payment_id, payment.razorpay_order_id, order.get("amount"))
+        until = _grant_paid_pro(user_id, payment.razorpay_payment_id, payment.razorpay_order_id, amount, plan["days"])
     except Exception as exc:
         logger.exception("Payment %s verified but Pro could not be saved.", payment.razorpay_payment_id)
         raise HTTPException(status_code=502, detail="Your payment went through but Pro could not be saved yet. It will be applied automatically; if not, contact the admin with your payment id.") from exc
@@ -3157,18 +3178,18 @@ async def billing_webhook(request: Request) -> dict[str, str]:
     order_id = str(payment_entity.get("order_id") or order_entity.get("id") or "")
     if not payment_id or not order_id:
         return {"status": "ignored"}
-    notes = order_entity.get("notes") or payment_entity.get("notes") or {}
+    try:
+        order = billing.fetch_order(order_id)
+    except BillingError:
+        logger.exception("Webhook could not fetch order %s.", order_id)
+        raise HTTPException(status_code=502, detail="Could not read the order.")
+    notes = order.get("notes") or {}
     user_id = str(notes.get("user_id") or "") if isinstance(notes, dict) else ""
-    if not user_id:
-        try:
-            user_id = str((billing.fetch_order(order_id).get("notes") or {}).get("user_id") or "")
-        except BillingError:
-            logger.exception("Webhook could not fetch order %s.", order_id)
-            raise HTTPException(status_code=502, detail="Could not read the order.")
     if not valid_user_id(user_id):
         return {"status": "ignored"}
+    plan, amount = _plan_from_order(order)
     try:
-        _grant_paid_pro(user_id, payment_id, order_id, payment_entity.get("amount") or order_entity.get("amount_paid"))
+        _grant_paid_pro(user_id, payment_id, order_id, amount, plan["days"])
     except Exception as exc:
         logger.exception("Webhook could not give Pro for payment %s.", payment_id)
         raise HTTPException(status_code=502, detail="Could not save the plan; Razorpay will retry.") from exc
