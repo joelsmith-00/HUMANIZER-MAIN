@@ -80,10 +80,32 @@ key_is_placeholder = not gemini_api_key or any(
 if key_is_placeholder:
     logger.error("GEMINI_API_KEY is missing or still a placeholder.")
 
-configured_origins = os.getenv("ALLOWED_ORIGINS", "")
-allowed_origins = [origin.strip() for origin in configured_origins.split(",") if origin.strip()]
-if not allowed_origins:
-    allowed_origins = ["http://localhost:5173"]
+def cors_settings() -> dict[str, Any]:
+    configured_origins = os.getenv("ALLOWED_ORIGINS", "")
+    allowed_origins = []
+    for configured_origin in configured_origins.split(","):
+        origin = configured_origin.strip()
+        if len(origin) >= 2 and origin[0] == origin[-1] and origin[0] in ("'", '"'):
+            origin = origin[1:-1].strip()
+        origin = origin.rstrip("/")
+        if origin:
+            allowed_origins.append(origin)
+    if not allowed_origins:
+        allowed_origins = ["http://localhost:5173"]
+
+    settings: dict[str, Any] = {"allow_origins": allowed_origins}
+    origin_regex = (os.getenv("ALLOWED_ORIGIN_REGEX") or "").strip()
+    if origin_regex:
+        settings["allow_origin_regex"] = origin_regex
+    return settings
+
+
+_cors_settings = cors_settings()
+logger.info(
+    "CORS settings: allowed_origins=%s allow_origin_regex_set=%s",
+    len(_cors_settings["allow_origins"]),
+    bool(_cors_settings.get("allow_origin_regex")),
+)
 
 app = FastAPI(title="Humanizer Pro API")
 HUMANIZE_JOB_TTL_SECONDS = 30 * 60
@@ -149,7 +171,7 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
     )
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=allowed_origins,
+    **_cors_settings,
     allow_methods=["*"],
     allow_headers=["*"],
     expose_headers=[
