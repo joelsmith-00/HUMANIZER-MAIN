@@ -691,6 +691,7 @@ def _parse_judgments(
 def _gemini_judgments(
     paragraphs: list[dict[str, str | int]],
     call_budget: dict[str, int] | None = None,
+    task: str = "scoring",
 ) -> dict[int, dict[str, Any]]:
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key and not _use_llm_router():
@@ -731,7 +732,7 @@ def _gemini_judgments(
                     call_budget["used"] += 1
                 if _use_llm_router():
                     response_text = _routed_json(
-                        "scoring",
+                        task,
                         prompt,
                         schema=types.Schema(
                             type="ARRAY",
@@ -1353,7 +1354,7 @@ def paper_report(
     sections = assign_sections(paragraphs)
 
     call_budget = {"used": 0}
-    scored = _score_paragraphs(paragraphs, call_budget)
+    scored = _score_paragraphs(paragraphs, call_budget, "report_scoring")
     body = [p for p, section in zip(paragraphs, sections) if section.lower() not in _NON_BODY_SECTIONS]
     similarity = None
     if source_files:
@@ -2125,12 +2126,13 @@ def _word_count(text: str) -> int:
 def _score_paragraphs(
     paragraphs: list[dict[str, Any]],
     call_budget: dict[str, int] | None = None,
+    task: str = "scoring",
 ) -> list[dict[str, Any]]:
     scored_paragraphs = [
         {**paragraph, "heuristic_score": heuristic_score(str(paragraph["text"]))}
         for paragraph in paragraphs
     ]
-    judgments = _gemini_judgments(scored_paragraphs, call_budget)
+    judgments = _gemini_judgments(scored_paragraphs, call_budget, task)
     results = []
     for paragraph in scored_paragraphs:
         index = int(paragraph["index"])
@@ -2998,14 +3000,16 @@ def _auth_users_from_supabase() -> list[dict[str, Any]] | None:
             batch = client.auth.admin.list_users(page=page, per_page=1000) or []
             for account in batch:
                 metadata = getattr(account, "user_metadata", None) or {}
+                app_metadata = getattr(account, "app_metadata", None) or {}
                 accounts.append({
                     "id": str(account.id),
                     "full_name": str(metadata.get("full_name") or "").strip()[:120] if isinstance(metadata, dict) else "",
                     "role": str(metadata.get("role") or "").strip()[:40] if isinstance(metadata, dict) else "",
                     "created_at": _iso(getattr(account, "created_at", None)),
                     "last_sign_in_at": _iso(getattr(account, "last_sign_in_at", None)),
-                    "plan": plan_from_metadata(getattr(account, "app_metadata", None)),
-                    "pro_until": to_iso(until_from_metadata(getattr(account, "app_metadata", None))),
+                    "plan": plan_from_metadata(app_metadata),
+                    "pro_until": to_iso(until_from_metadata(app_metadata)),
+                    "payments": app_metadata.get("payments", []) if isinstance(app_metadata, dict) else [],
                 })
             if len(batch) < 1000:
                 break
@@ -3077,11 +3081,11 @@ def _supabase_admin_or_none() -> Client | None:
     return _get_supabase_admin_client(supabase_url, service_role_key)
 
 
-def _grant_paid_pro(user_id: str, payment_id: str, order_id: str, amount: int | None, days: int) -> str | None:
+def _grant_paid_pro(user_id: str, payment_id: str, order_id: str, amount: int | None, days: int, plan_id: str) -> str | None:
     """Add one paid Pro period to the user. Each payment is applied once. Returns the new end date (ISO), or None when
     the user already has Pro with no end date (given by an admin)."""
     now = time.time()
-    if not payment_log.claim(payment_id, {"user_id": user_id, "order_id": order_id, "amount": amount, "days": days}):
+    if not payment_log.claim(payment_id, {"user_id": user_id, "order_id": order_id, "amount": amount, "days": days, "plan_id": plan_id}):
         until = plan_store.until(user_id)
         return to_iso(until)
     try:
@@ -3098,7 +3102,25 @@ def _grant_paid_pro(user_id: str, payment_id: str, order_id: str, amount: int | 
             else:
                 start = current_until if current_plan == PRO and current_until and current_until > now else now
                 new_until = start + days * 86400
-            client.auth.admin.update_user_by_id(user_id, {"app_metadata": {"plan": PRO, "pro_until": to_iso(new_until), "last_payment_id": payment_id}})
+            pro_until = to_iso(new_until)
+            existing_payments = metadata.get("payments") if isinstance(metadata.get("payments"), list) else []
+            payment_entry = {
+                "payment_id": payment_id,
+                "order_id": order_id,
+                "plan_id": plan_id,
+                "days": days,
+                "amount_inr": (amount or 0) / 100,
+                "paid_at": to_iso(now),
+                "pro_until": pro_until,
+            }
+            client.auth.admin.update_user_by_id(user_id, {
+                "app_metadata": {
+                    "plan": PRO,
+                    "pro_until": pro_until,
+                    "last_payment_id": payment_id,
+                    "payments": [payment_entry, *existing_payments[:19]],
+                },
+            })
         else:
             current_plan = plan_store.get(user_id)
             current_until = plan_store.until(user_id)
@@ -3118,6 +3140,27 @@ def _grant_paid_pro(user_id: str, payment_id: str, order_id: str, amount: int | 
 def billing_config() -> dict[str, Any]:
     """Whether payments are on, the price and the public Razorpay key id (never the secret)."""
     return billing.public_config()
+
+
+@app.get("/api/billing/me")
+def billing_me(current_user: dict[str, str | None] = Depends(get_current_user)) -> dict[str, Any]:
+    """The signed-in user's plan and payment history. Supabase is authoritative when configured."""
+    user_id = str(current_user["id"])
+    client = _supabase_admin_or_none()
+    if client is not None:
+        account = client.auth.admin.get_user_by_id(user_id).user
+        metadata = getattr(account, "app_metadata", None) or {}
+        payments = metadata.get("payments", []) if isinstance(metadata, dict) else []
+        return {
+            "plan": plan_from_metadata(metadata) or FREE,
+            "pro_until": to_iso(until_from_metadata(metadata)),
+            "payments": payments if isinstance(payments, list) else [],
+        }
+    return {
+        "plan": plan_store.get(user_id),
+        "pro_until": to_iso(plan_store.until(user_id)),
+        "payments": [],
+    }
 
 
 class BillingOrderRequest(BaseModel):
@@ -3174,7 +3217,7 @@ def billing_verify(payment: PaymentConfirmation, current_user: dict[str, str | N
         raise HTTPException(status_code=403, detail="This payment belongs to a different account.")
     plan, amount = _plan_from_order(order)
     try:
-        until = _grant_paid_pro(user_id, payment.razorpay_payment_id, payment.razorpay_order_id, amount, plan["days"])
+        until = _grant_paid_pro(user_id, payment.razorpay_payment_id, payment.razorpay_order_id, amount, plan["days"], plan["id"])
     except Exception as exc:
         logger.exception("Payment %s verified but Pro could not be saved.", payment.razorpay_payment_id)
         raise HTTPException(status_code=502, detail="Your payment went through but Pro could not be saved yet. It will be applied automatically; if not, contact the admin with your payment id.") from exc
@@ -3211,7 +3254,7 @@ async def billing_webhook(request: Request) -> dict[str, str]:
         return {"status": "ignored"}
     plan, amount = _plan_from_order(order)
     try:
-        _grant_paid_pro(user_id, payment_id, order_id, amount, plan["days"])
+        _grant_paid_pro(user_id, payment_id, order_id, amount, plan["days"], plan["id"])
     except Exception as exc:
         logger.exception("Webhook could not give Pro for payment %s.", payment_id)
         raise HTTPException(status_code=502, detail="Could not save the plan; Razorpay will retry.") from exc
@@ -3221,16 +3264,30 @@ async def billing_webhook(request: Request) -> dict[str, str]:
 @app.get("/api/admin/payments")
 def admin_payments(current_user: dict[str, str | None] = Depends(admin_user)) -> dict[str, Any]:
     """Recent Pro payments on this server: who (name), amount and date. No card or UPI details are ever stored."""
-    names = {user["id"]: user.get("name") or "" for user in user_directory.all()}
+    accounts = _auth_users_from_supabase()
     rows = []
-    for record in payment_log.recent():
-        rows.append({
-            "payment_id": record.get("payment_id"),
-            "name": names.get(str(record.get("user_id")), "") or "Unnamed user",
-            "amount_inr": (record.get("amount") or 0) / 100 if record.get("amount") else None,
-            "days": record.get("days"),
-            "at": record.get("at"),
-        })
+    if accounts is not None:
+        for account in accounts:
+            name = account.get("full_name") or "Unnamed user"
+            for payment in account.get("payments") or []:
+                if isinstance(payment, dict):
+                    rows.append({
+                        **payment,
+                        "name": name,
+                        "at": payment.get("paid_at"),
+                    })
+        rows.sort(key=lambda row: str(row.get("paid_at") or ""), reverse=True)
+        rows = rows[:200]
+    else:
+        names = {user["id"]: user.get("name") or "" for user in user_directory.all()}
+        for record in payment_log.recent():
+            rows.append({
+                "payment_id": record.get("payment_id"),
+                "name": names.get(str(record.get("user_id")), "") or "Unnamed user",
+                "amount_inr": (record.get("amount") or 0) / 100 if record.get("amount") else None,
+                "days": record.get("days"),
+                "at": record.get("at"),
+            })
     return {"payments": rows, "billing": billing.public_config()}
 
 

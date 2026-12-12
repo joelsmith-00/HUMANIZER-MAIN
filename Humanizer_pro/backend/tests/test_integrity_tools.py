@@ -141,7 +141,7 @@ def paper_docx() -> bytes:
 class PaperReportApiTests(unittest.TestCase):
     def setUp(self):
         self.originals = (main._score_paragraphs, main._record_document_history, main.app.dependency_overrides.get(main.get_current_user))
-        main._score_paragraphs = lambda ps, call_budget=None: [
+        main._score_paragraphs = lambda ps, call_budget=None, task="scoring": [
             {**p, "ai_likelihood": 90 if "dominant" in p["text"] else 20, "reason": "fixture", "flagged_sentences": []} for p in ps
         ]
         main._record_document_history = lambda **kwargs: None

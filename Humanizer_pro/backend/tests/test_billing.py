@@ -261,4 +261,62 @@ class BillingApiTests(unittest.TestCase):
             self.assertEqual(saved["plan"], "pro")
             self.assertEqual(saved["last_payment_id"], "pay_s")
             self.assertEqual(saved["pro_until"], body["pro_until"])
+            self.assertEqual(saved["payments"][0]["payment_id"], "pay_s")
+            self.assertEqual(saved["payments"][0]["plan_id"], "pro_30")
+            self.assertEqual(saved["payments"][0]["days"], 30)
+            self.assertEqual(saved["payments"][0]["amount_inr"], 100.0)
+            self.assertEqual(saved["payments"][0]["pro_until"], body["pro_until"])
             self.assertEqual(plan_from_metadata(metadata), "pro")
+
+            again = self.client.post("/api/billing/verify", json=confirmation)
+            self.assertEqual(again.status_code, 200)
+            self.assertEqual(len(updates), 1)
+            self.assertEqual(len(metadata["payments"]), 1)
+
+    def test_billing_me_returns_only_current_users_payments(self):
+        os.environ["SUPABASE_URL"] = "https://example.supabase.co"
+        os.environ["SUPABASE_SERVICE_ROLE_KEY"] = "service-role-placeholder"
+        payments_by_user = {
+            "student-1": [{"payment_id": "pay_1", "days": 10, "amount_inr": 30, "paid_at": "2026-01-01T00:00:00+00:00"}],
+            "student-2": [{"payment_id": "pay_2", "days": 20, "amount_inr": 60, "paid_at": "2026-01-02T00:00:00+00:00"}],
+        }
+
+        def get_user(uid):
+            return SimpleNamespace(user=SimpleNamespace(app_metadata={
+                "plan": "pro",
+                "pro_until": "2999-01-01T00:00:00Z",
+                "payments": payments_by_user[uid],
+            }))
+
+        fake_client = SimpleNamespace(auth=SimpleNamespace(admin=SimpleNamespace(get_user_by_id=get_user)))
+        with mock.patch.object(main, "_get_supabase_admin_client", return_value=fake_client):
+            body = self.client.get("/api/billing/me").json()
+        self.assertEqual(body["payments"], payments_by_user["student-1"])
+        self.assertNotIn("pay_2", json.dumps(body))
+
+    def test_admin_payments_uses_supabase_names_without_emails(self):
+        os.environ["SUPABASE_URL"] = "https://example.supabase.co"
+        os.environ["SUPABASE_SERVICE_ROLE_KEY"] = "service-role-placeholder"
+        account = SimpleNamespace(
+            id="student-1",
+            email="private@example.com",
+            user_metadata={"full_name": "Asha"},
+            app_metadata={"payments": [{
+                "payment_id": "pay_admin",
+                "order_id": "order_1",
+                "plan_id": "pro_10",
+                "days": 10,
+                "amount_inr": 30,
+                "paid_at": "2026-01-01T00:00:00+00:00",
+                "pro_until": "2026-01-11T00:00:00+00:00",
+            }]},
+        )
+        admin_api = SimpleNamespace(list_users=lambda page, per_page: [account])
+        fake_client = SimpleNamespace(auth=SimpleNamespace(admin=admin_api))
+        self.as_user({"id": "admin", "email": "admin@college.edu"})
+        with mock.patch.object(main, "_get_supabase_admin_client", return_value=fake_client):
+            body = self.client.get("/api/admin/payments").json()
+        self.assertEqual(body["payments"][0]["name"], "Asha")
+        self.assertEqual(body["payments"][0]["payment_id"], "pay_admin")
+        self.assertNotIn("email", json.dumps(body))
+        self.assertNotIn("private@example.com", json.dumps(body))

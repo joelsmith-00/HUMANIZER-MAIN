@@ -20,8 +20,14 @@ services:
         sync: false
       # Provider order per task. Only providers with a key are useful; list the ones you configured.
       - key: REWRITE_PROVIDERS
-        value: groq,openrouter,gemini
+        value: groq,gemini
+      - key: PAPER_PROVIDERS
+        value: groq,gemini
+      - key: CLASSIFICATION_PROVIDERS
+        value: groq,gemini
       - key: SCORING_PROVIDERS
+        value: groq,gemini
+      - key: REPORT_SCORING_PROVIDERS
         value: gemini,groq
       # Per-user limits on AI-backed endpoints. 0 disables a limit.
       - key: RATE_LIMIT_PER_MINUTE

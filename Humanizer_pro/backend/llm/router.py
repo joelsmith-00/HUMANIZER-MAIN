@@ -16,6 +16,13 @@ from .gemini import GeminiClient
 from .openai_compatible import OpenAICompatibleClient
 
 logger = logging.getLogger(__name__)
+DEFAULT_PROVIDERS = {
+    "rewrite": "groq,gemini",
+    "paper": "groq,gemini",
+    "classification": "groq,gemini",
+    "scoring": "groq,gemini",
+    "report_scoring": "gemini,groq",
+}
 
 
 @dataclass(frozen=True)
@@ -103,7 +110,7 @@ class LLMRouter:
         self.clients: dict[str, LLMClient] = {}
 
     def providers(self, task: str) -> list[str]:
-        raw = os.getenv(f"{task.upper()}_PROVIDERS", "groq,openrouter,gemini")
+        raw = os.getenv(f"{task.upper()}_PROVIDERS", DEFAULT_PROVIDERS.get(task, "groq,gemini"))
         return [name.strip().lower() for name in raw.split(",") if name.strip()]
 
     def _client(self, name: str) -> LLMClient:

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { BadgeCheck, Check, Crown, Infinity as InfinityIcon, Lock, ShieldCheck, Timer, X } from 'lucide-react'
-import { Button, Skeleton } from '../UI'
+import { Button, Card, Skeleton } from '../UI'
 import { readError } from '../../lib/download'
 import { refreshUsage, useToolUsage } from '../../lib/usage'
 
@@ -48,6 +48,7 @@ export default function ProPlanTool({ apiFetch, onError, onSuccess }) {
   const [selectedPlanId, setSelectedPlanId] = useState('pro_30')
   const [reloadCount, setReloadCount] = useState(0)
   const [timedOut, setTimedOut] = useState(false)
+  const [payments, setPayments] = useState(null)
 
   useEffect(() => {
     let alive = true
@@ -65,6 +66,21 @@ export default function ProPlanTool({ apiFetch, onError, onSuccess }) {
       })
     return () => { alive = false }
   }, [apiFetch, reloadCount])
+
+  async function loadPaymentHistory() {
+    try {
+      const response = await apiFetch('/api/billing/me')
+      if (!response.ok) throw new Error('Unable to load payment history')
+      const body = await response.json()
+      setPayments(body.payments || [])
+    } catch {
+      setPayments([])
+    }
+  }
+
+  useEffect(() => {
+    loadPaymentHistory()
+  }, [apiFetch])
 
   useEffect(() => {
     setTimedOut(false)
@@ -111,7 +127,8 @@ export default function ProPlanTool({ apiFetch, onError, onSuccess }) {
             const body = await confirm.json()
             setPaid(body)
             await refreshUsage()
-            onSuccess?.('Payment received. You are on Pro now: no hourly limit.')
+            await loadPaymentHistory()
+            onSuccess?.(`Payment received: ${selectedPlan?.days || order.days} days of Pro, until ${dateText(body.pro_until)}. Razorpay has emailed your receipt.`)
           } catch (confirmError) {
             onError?.(`${confirmError.message} Payment id: ${result.razorpay_payment_id}`)
           } finally {
@@ -194,6 +211,32 @@ export default function ProPlanTool({ apiFetch, onError, onSuccess }) {
           </button>
         ))}
       </div>
+
+      <Card className="p-5">
+        <h2 className="text-sm font-semibold text-copy">Your payments</h2>
+        {payments === null ? (
+          <Skeleton className="mt-4 h-20 w-full" />
+        ) : payments.length ? (
+          <div className="mt-4 overflow-x-auto">
+            <table className="w-full min-w-[38rem] text-left text-sm">
+              <thead className="text-xs uppercase tracking-[0.1em] text-subtle"><tr><th className="pb-2">Date</th><th className="pb-2">Plan</th><th className="pb-2">Amount</th><th className="pb-2">Payment id</th><th className="pb-2">Pro until</th></tr></thead>
+              <tbody>
+                {payments.map((payment) => (
+                  <tr className="border-t border-line" key={payment.payment_id}>
+                    <td className="py-2 text-muted">{dateText(payment.paid_at)}</td>
+                    <td className="py-2 text-copy">{payment.days} days</td>
+                    <td className="py-2 text-copy">₹{payment.amount_inr}</td>
+                    <td className="py-2 font-mono text-xs text-muted">{payment.payment_id}</td>
+                    <td className="py-2 text-muted">{dateText(payment.pro_until)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <p className="mt-3 text-sm text-muted">No payments yet.</p>
+        )}
+      </Card>
 
       {config.enabled ? (
         <Button className="w-full" disabled={usage.is_admin || (isPro && !until) || !selectedPlan} loading={busy} onClick={pay} variant="primary">
