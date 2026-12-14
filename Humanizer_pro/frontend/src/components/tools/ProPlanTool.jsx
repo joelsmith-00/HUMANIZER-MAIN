@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { BadgeCheck, Check, Crown, Infinity as InfinityIcon, Lock, ShieldCheck, Timer, X } from 'lucide-react'
 import { Button, Card, Skeleton } from '../UI'
+import { useAuth } from '../../auth/AuthContext'
 import { readError } from '../../lib/download'
 import { refreshUsage, useToolUsage } from '../../lib/usage'
 
@@ -39,6 +40,7 @@ const FREE_POINTS = [[true, 'Every tool'], [true, 'PDF Tools'], [false, '3 uses 
 const PRO_POINTS = ['Every tool, as often as you like', 'No waiting, ever', 'PDF Tools without limits', 'Pay with UPI, card, netbanking or wallet']
 
 export default function ProPlanTool({ apiFetch, onError, onSuccess }) {
+  const { session } = useAuth()
   const usage = useToolUsage()
   const onErrorRef = useRef(onError)
   onErrorRef.current = onError
@@ -49,6 +51,10 @@ export default function ProPlanTool({ apiFetch, onError, onSuccess }) {
   const [reloadCount, setReloadCount] = useState(0)
   const [timedOut, setTimedOut] = useState(false)
   const [payments, setPayments] = useState(null)
+  const [paymentId, setPaymentId] = useState('')
+  const [claimBusy, setClaimBusy] = useState(false)
+  const [claimError, setClaimError] = useState('')
+  const [claimSuccess, setClaimSuccess] = useState('')
 
   useEffect(() => {
     let alive = true
@@ -148,6 +154,29 @@ export default function ProPlanTool({ apiFetch, onError, onSuccess }) {
     }
   }
 
+  async function claimPayment() {
+    setClaimBusy(true)
+    setClaimError('')
+    setClaimSuccess('')
+    try {
+      const response = await apiFetch('/api/billing/claim', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ payment_id: paymentId.trim() }),
+      })
+      if (!response.ok) throw new Error(await readError(response, 'The payment could not be claimed'))
+      const body = await response.json()
+      setPaid(body)
+      setClaimSuccess(`Pro is active for ${body.days} days, until ${dateText(body.pro_until)}.`)
+      await refreshUsage()
+      await loadPaymentHistory()
+    } catch (claimError) {
+      setClaimError(claimError.message)
+    } finally {
+      setClaimBusy(false)
+    }
+  }
+
   if (!config || !usage) {
     if (timedOut) {
       return (
@@ -166,6 +195,7 @@ export default function ProPlanTool({ apiFetch, onError, onSuccess }) {
   const selectedPlan = plans.find((plan) => plan.id === selectedPlanId) || plans[0]
   const price = selectedPlan?.price_inr ?? config.price_inr ?? 100
   const period = periodText(selectedPlan?.days ?? config.days ?? 30)
+  const userEmail = session?.user?.email || ''
 
   return (
     <div className="space-y-6">
@@ -246,6 +276,47 @@ export default function ProPlanTool({ apiFetch, onError, onSuccess }) {
         <p className="flex items-start gap-2 rounded-control border border-line bg-background/40 p-3 text-xs leading-5 text-muted"><X className="mt-0.5 shrink-0 text-subtle" size={14} />Online payment is not switched on yet. Ask your admin to give you Pro.</p>
       )}
       {config.enabled && config.test_mode && <p className="mt-2 text-center text-[11px] text-warning">Test mode: no real money is taken.</p>}
+      {config.payment_page_url && (
+        <Card className="min-w-0 p-5">
+          <h2 className="text-sm font-semibold text-copy">Or pay with our Razorpay page</h2>
+          <div className="mt-4 space-y-5">
+            <div>
+              <p className="text-xs font-semibold uppercase tracking-[0.08em] text-subtle">Step 1</p>
+              <p className="mt-2 text-sm leading-6 text-muted">Enter Rs {price} on the payment page.</p>
+              <p className="mt-1 break-all text-sm leading-6 text-muted">Use the same email as your Humanizer Pro account: {userEmail}</p>
+              <a
+                className="mt-3 inline-flex min-h-11 items-center justify-center rounded-control border border-line bg-white/[0.035] px-4 py-2.5 text-sm font-semibold text-copy transition hover:border-line-strong hover:bg-white/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                href={config.payment_page_url}
+                rel="noopener noreferrer"
+                target="_blank"
+              >
+                Open payment page
+              </a>
+            </div>
+            <div className="min-w-0 border-t border-line pt-5">
+              <p className="text-xs font-semibold uppercase tracking-[0.08em] text-subtle">Step 2</p>
+              <label className="mt-2 block text-sm leading-6 text-muted" htmlFor="razorpay-payment-id">Payment ID (starts with pay_)</label>
+              <div className="mt-2 flex min-w-0 flex-col gap-2 sm:flex-row">
+                <input
+                  aria-label="Payment ID (starts with pay_)"
+                  autoComplete="off"
+                  className="field-input field-shell min-w-0 flex-1"
+                  id="razorpay-payment-id"
+                  onChange={(event) => setPaymentId(event.target.value)}
+                  placeholder="pay_..."
+                  type="text"
+                  value={paymentId}
+                />
+                <Button className="w-full sm:w-auto" disabled={!paymentId.trim()} loading={claimBusy} onClick={claimPayment} variant="primary">
+                  I have paid - activate Pro
+                </Button>
+              </div>
+              {claimError && <p role="alert" className="mt-3 text-sm leading-6 text-danger">{claimError}</p>}
+              {claimSuccess && <p role="status" className="mt-3 text-sm leading-6 text-success">{claimSuccess}</p>}
+            </div>
+          </div>
+        </Card>
+      )}
       <p className="flex items-center gap-2 text-xs text-subtle"><ShieldCheck className="text-accent" size={14} />Payments are handled by Razorpay. Humanizer Pro never sees or stores your card or UPI details. Pro is one-time per {period}; it does not renew by itself.</p>
     </div>
   )

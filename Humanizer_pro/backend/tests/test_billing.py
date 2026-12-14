@@ -32,6 +32,7 @@ class FakeRazorpay:
 
     def __init__(self):
         self.orders = {}
+        self.payments = {}
         self.calls = []
 
     def handler(self, request):
@@ -46,10 +47,32 @@ class FakeRazorpay:
         if request.method == "GET" and request.url.path.startswith("/v1/orders/"):
             order = self.orders.get(request.url.path.rsplit("/", 1)[-1])
             return httpx.Response(200, json=order) if order else httpx.Response(400, json={"error": {"description": "The id provided does not exist"}})
+        if request.method == "GET" and request.url.path.startswith("/v1/payments/"):
+            payment = self.payments.get(request.url.path.rsplit("/", 1)[-1])
+            return httpx.Response(200, json=payment) if payment else httpx.Response(400, json={"error": {"description": "The id provided does not exist"}})
         return httpx.Response(404, json={})
 
     def client(self, config, client):
         return httpx.Client(base_url=billing.API_BASE, auth=(config["key_id"], config["key_secret"]), transport=httpx.MockTransport(self.handler))
+
+    def add_payment(
+        self,
+        payment_id,
+        amount,
+        email="s1@college.edu",
+        status="captured",
+        created_at=None,
+        order_id="order_claim",
+    ):
+        self.payments[payment_id] = {
+            "id": payment_id,
+            "amount": amount,
+            "currency": "INR",
+            "status": status,
+            "email": email,
+            "created_at": time.time() if created_at is None else created_at,
+            "order_id": order_id,
+        }
 
 
 class BillingHelperTests(unittest.TestCase):
@@ -76,7 +99,12 @@ class BillingHelperTests(unittest.TestCase):
         self.assertIsNone(store.until("u"))
 
     def test_public_config_hides_secrets(self):
-        with mock.patch.dict(os.environ, {"RAZORPAY_KEY_ID": KEY_ID, "RAZORPAY_KEY_SECRET": KEY_SECRET, "RAZORPAY_WEBHOOK_SECRET": WEBHOOK_SECRET}):
+        with mock.patch.dict(os.environ, {
+            "RAZORPAY_KEY_ID": KEY_ID,
+            "RAZORPAY_KEY_SECRET": KEY_SECRET,
+            "RAZORPAY_WEBHOOK_SECRET": WEBHOOK_SECRET,
+            "RAZORPAY_ME_URL": "https://razorpay.me/@joelsmithmohanrajdavid",
+        }):
             config = billing.public_config()
         self.assertEqual(config, {
             "enabled": True,
@@ -85,6 +113,7 @@ class BillingHelperTests(unittest.TestCase):
             "price_inr": 100,
             "days": 30,
             "currency": "INR",
+            "payment_page_url": "https://razorpay.me/@joelsmithmohanrajdavid",
             "plans": [
                 {"id": "pro_10", "days": 10, "price_inr": 30, "label": "10 days"},
                 {"id": "pro_20", "days": 20, "price_inr": 60, "label": "20 days"},
@@ -101,6 +130,7 @@ class BillingApiTests(unittest.TestCase):
         for key in ("SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY"):
             os.environ.pop(key, None)
         self.razorpay = FakeRazorpay()
+        main.claim_limiter.reset()
         self.patch = mock.patch.object(billing, "_client", self.razorpay.client)
         self.patch.start()
         self.saved_override = main.app.dependency_overrides.get(main.get_current_user)
@@ -121,6 +151,9 @@ class BillingApiTests(unittest.TestCase):
     def pay(self, payment_id="pay_1", plan_id="pro_30"):
         order = self.client.post("/api/billing/order", json={"plan_id": plan_id}).json()
         return order, {"razorpay_order_id": order["order_id"], "razorpay_payment_id": payment_id, "razorpay_signature": sign(f"{order['order_id']}|{payment_id}", KEY_SECRET)}
+
+    def claim(self, payment_id):
+        return self.client.post("/api/billing/claim", json={"payment_id": payment_id})
 
     def test_config_and_order(self):
         config = self.client.get("/api/billing/config").json()
@@ -171,6 +204,67 @@ class BillingApiTests(unittest.TestCase):
             self.assertEqual(response.status_code, 200, response.text)
             until = to_timestamp(response.json()["pro_until"])
             self.assertAlmostEqual(until, time.time() + days * DAY, delta=60)
+
+    def test_claiming_payment_page_payments_grants_the_exact_plan(self):
+        for index, (amount, days) in enumerate(((3000, 10), (6000, 20), (10000, 30)), 1):
+            payment_id = f"pay_claim{index}0000"
+            self.as_user({"id": f"claim-{index}", "email": f"claim{index}@college.edu", "name": "Claim"})
+            self.razorpay.add_payment(payment_id, amount, email=f"claim{index}@college.edu")
+            response = self.claim(payment_id)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["days"], days)
+            until = to_timestamp(response.json()["pro_until"])
+            self.assertAlmostEqual(until, time.time() + days * DAY, delta=60)
+
+    def test_claim_refuses_wrong_amount_and_uncaptured_payment(self):
+        self.razorpay.add_payment("pay_wrong50000", 5000)
+        response = self.claim("pay_wrong50000")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["message"], "The amount must be exactly Rs 30, Rs 60 or Rs 100.")
+
+        self.razorpay.add_payment("pay_pending000", 3000, status="authorized")
+        response = self.claim("pay_pending000")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["message"], "This payment is not complete yet.")
+
+    def test_claim_refuses_different_email(self):
+        self.razorpay.add_payment("pay_otheremail", 3000, email="other@college.edu")
+        response = self.claim("pay_otheremail")
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(
+            response.json()["message"],
+            "This payment was made with a different email. Pay again using your account email, or contact the admin.",
+        )
+
+    def test_claim_reuses_payment_once_and_does_not_extend_again(self):
+        self.razorpay.add_payment("pay_reuse00000", 3000)
+        first = self.claim("pay_reuse00000")
+        self.assertEqual(first.status_code, 200, first.text)
+        until = plans.until("student-1")
+        again = self.claim("pay_reuse00000")
+        self.assertEqual(again.status_code, 409)
+        self.assertEqual(again.json()["message"], "This payment has already been used.")
+        self.assertEqual(plans.until("student-1"), until)
+
+    def test_another_user_cannot_claim_a_used_payment(self):
+        self.razorpay.add_payment("pay_another000", 3000)
+        self.assertEqual(self.claim("pay_another000").status_code, 200)
+        self.as_user({"id": "student-2", "email": "s1@college.edu", "name": "Other"})
+        response = self.claim("pay_another000")
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(plans.get("student-2"), "free")
+
+    def test_claim_refuses_payment_older_than_seven_days(self):
+        self.razorpay.add_payment("pay_old0000000", 3000, created_at=time.time() - 8 * DAY)
+        response = self.claim("pay_old0000000")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["message"], "This payment is older than 7 days.")
+
+    def test_claim_limits_attempts_to_five_per_hour(self):
+        for _ in range(5):
+            self.assertEqual(self.claim("bad").status_code, 400)
+        response = self.claim("bad")
+        self.assertEqual(response.status_code, 429)
 
     def test_same_payment_is_applied_once_and_second_payment_adds_time(self):
         _, confirmation = self.pay("pay_1")

@@ -13,6 +13,7 @@ Settings (environment variables, server only; never put the secret in the fronte
   RAZORPAY_KEY_ID          rzp_test_... or rzp_live_... (the public half, sent to the browser)
   RAZORPAY_KEY_SECRET      the secret half
   RAZORPAY_WEBHOOK_SECRET  the secret you type when you add the webhook in the Razorpay dashboard
+  RAZORPAY_ME_URL          public Razorpay payment page URL (default empty)
   PRO_PRICE_INR            price of one Pro period in rupees (default 99)
   PRO_PLAN_DAYS            length of one Pro period in days (default 30)
 """
@@ -57,13 +58,14 @@ def settings() -> dict[str, Any]:
         "price_inr": PLAN_BY_ID["pro_30"]["price_inr"],
         "days": PLAN_BY_ID["pro_30"]["days"],
         "currency": "INR",
+        "payment_page_url": (os.getenv("RAZORPAY_ME_URL") or "").strip(),
     }
 
 
 def public_config() -> dict[str, Any]:
     """What the browser may see: never the secrets."""
     config = settings()
-    public = {key: config[key] for key in ("enabled", "key_id", "test_mode", "price_inr", "days", "currency")}
+    public = {key: config[key] for key in ("enabled", "key_id", "test_mode", "price_inr", "days", "currency", "payment_page_url")}
     public["plans"] = [dict(plan) for plan in PLANS]
     return public
 
@@ -73,6 +75,13 @@ def plan_for_id(plan_id: str) -> dict[str, Any]:
     if plan is None:
         raise BillingError("Unknown Pro plan.", 400)
     return dict(plan)
+
+
+def plan_for_amount(paise: int) -> dict[str, Any]:
+    for plan in PLANS:
+        if plan["price_inr"] * 100 == paise:
+            return dict(plan)
+    raise BillingError("The amount must be exactly Rs 30, Rs 60 or Rs 100.", 400)
 
 
 def _client(config: dict[str, Any], client: httpx.Client | None) -> httpx.Client:
@@ -125,6 +134,10 @@ def create_order(user_id: str, plan_id: str = "pro_30", client: httpx.Client | N
 
 def fetch_order(order_id: str, client: httpx.Client | None = None) -> dict[str, Any]:
     return _call("GET", f"/orders/{order_id}", settings(), client)
+
+
+def fetch_payment(payment_id: str, client: httpx.Client | None = None) -> dict[str, Any]:
+    return _call("GET", f"/payments/{payment_id}", settings(), client)
 
 
 def _hmac(secret: str, message: bytes) -> str:

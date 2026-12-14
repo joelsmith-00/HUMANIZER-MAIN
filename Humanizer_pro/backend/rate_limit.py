@@ -19,6 +19,7 @@ import time
 from collections import defaultdict, deque
 
 MINUTE = 60.0
+HOUR = 3600.0
 DAY = 86400.0
 
 
@@ -42,9 +43,16 @@ class RateLimiter:
         self._events: dict[str, deque[float]] = defaultdict(deque)
         self._lock = threading.Lock()
 
-    def check(self, key: str, per_minute: int | None = None, per_day: int | None = None) -> None:
+    def check(
+        self,
+        key: str,
+        per_minute: int | None = None,
+        per_hour: int | None = None,
+        per_day: int | None = None,
+    ) -> None:
         """Record one request for ``key`` or raise RateLimitExceeded without recording it."""
         per_minute = _limit("RATE_LIMIT_PER_MINUTE", 20) if per_minute is None else per_minute
+        per_hour = 0 if per_hour is None else per_hour
         per_day = _limit("RATE_LIMIT_PER_DAY", 300) if per_day is None else per_day
         now = self._clock()
         with self._lock:
@@ -57,6 +65,10 @@ class RateLimiter:
                 recent = [stamp for stamp in events if stamp > now - MINUTE]
                 if len(recent) >= per_minute:
                     raise RateLimitExceeded(math.ceil(recent[0] + MINUTE - now), "minute")
+            if per_hour:
+                recent = [stamp for stamp in events if stamp > now - HOUR]
+                if len(recent) >= per_hour:
+                    raise RateLimitExceeded(math.ceil(recent[0] + HOUR - now), "hour")
             events.append(now)
 
     def reset(self) -> None:

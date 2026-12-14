@@ -46,6 +46,8 @@ services:
         sync: false
       - key: RAZORPAY_WEBHOOK_SECRET
         sync: false
+      - key: RAZORPAY_ME_URL
+        value: "https://razorpay.me/@joelsmithmohanrajdavid"
       - key: PRO_PRICE_INR
         value: "99"
       - key: PRO_PLAN_DAYS

@@ -58,7 +58,7 @@ from paper_builder import (
     set_document_columns,
     with_acknowledgment,
 )
-from rate_limit import RateLimitExceeded, limiter
+from rate_limit import RateLimitExceeded, RateLimiter, limiter
 import pdf_tools
 import pymupdf
 from pdf_tools import PdfToolError
@@ -73,6 +73,7 @@ from usage_stats import is_admin, usage
 load_dotenv()
 
 logger = logging.getLogger(__name__)
+claim_limiter = RateLimiter()
 gemini_api_key = os.environ.get("GEMINI_API_KEY", "")
 key_is_placeholder = not gemini_api_key or any(
     marker in gemini_api_key.lower() for marker in ("placeholder", "replace-with", "your-")
@@ -3081,11 +3082,21 @@ def _supabase_admin_or_none() -> Client | None:
     return _get_supabase_admin_client(supabase_url, service_role_key)
 
 
-def _grant_paid_pro(user_id: str, payment_id: str, order_id: str, amount: int | None, days: int, plan_id: str) -> str | None:
+def _grant_paid_pro(
+    user_id: str,
+    payment_id: str,
+    order_id: str,
+    amount: int | None,
+    days: int,
+    plan_id: str,
+    raise_on_duplicate: bool = False,
+) -> str | None:
     """Add one paid Pro period to the user. Each payment is applied once. Returns the new end date (ISO), or None when
     the user already has Pro with no end date (given by an admin)."""
     now = time.time()
     if not payment_log.claim(payment_id, {"user_id": user_id, "order_id": order_id, "amount": amount, "days": days, "plan_id": plan_id}):
+        if raise_on_duplicate:
+            raise BillingError("This payment has already been used.", 409)
         until = plan_store.until(user_id)
         return to_iso(until)
     try:
@@ -3093,7 +3104,14 @@ def _grant_paid_pro(user_id: str, payment_id: str, order_id: str, amount: int | 
         if client is not None:
             account = client.auth.admin.get_user_by_id(user_id).user
             metadata = dict(getattr(account, "app_metadata", None) or {})
-            if metadata.get("last_payment_id") == payment_id:
+            existing_payments = metadata.get("payments") if isinstance(metadata.get("payments"), list) else []
+            already_used = metadata.get("last_payment_id") == payment_id or any(
+                isinstance(entry, dict) and entry.get("payment_id") == payment_id
+                for entry in existing_payments
+            )
+            if already_used:
+                if raise_on_duplicate:
+                    raise BillingError("This payment has already been used.", 409)
                 return metadata.get("pro_until")
             current_plan = plan_from_metadata(metadata)
             current_until = until_from_metadata(metadata)
@@ -3103,7 +3121,6 @@ def _grant_paid_pro(user_id: str, payment_id: str, order_id: str, amount: int | 
                 start = current_until if current_plan == PRO and current_until and current_until > now else now
                 new_until = start + days * 86400
             pro_until = to_iso(new_until)
-            existing_payments = metadata.get("payments") if isinstance(metadata.get("payments"), list) else []
             payment_entry = {
                 "payment_id": payment_id,
                 "order_id": order_id,
@@ -3131,6 +3148,8 @@ def _grant_paid_pro(user_id: str, payment_id: str, order_id: str, amount: int | 
                 new_until = start + days * 86400
         plan_store.set(user_id, PRO, by=f"razorpay:{payment_id}", until=new_until)
         return to_iso(new_until)
+    except BillingError:
+        raise
     except Exception:
         payment_log.forget(payment_id)
         raise
@@ -3188,6 +3207,10 @@ class PaymentConfirmation(BaseModel):
     razorpay_signature: str
 
 
+class PaymentClaimRequest(BaseModel):
+    payment_id: str
+
+
 def _plan_from_order(order: dict[str, Any]) -> tuple[dict[str, Any], int]:
     plan_id = str((order.get("notes") or {}).get("plan") or "")
     try:
@@ -3222,6 +3245,65 @@ def billing_verify(payment: PaymentConfirmation, current_user: dict[str, str | N
         logger.exception("Payment %s verified but Pro could not be saved.", payment.razorpay_payment_id)
         raise HTTPException(status_code=502, detail="Your payment went through but Pro could not be saved yet. It will be applied automatically; if not, contact the admin with your payment id.") from exc
     return {"plan": PRO, "pro_until": until, "payment_id": payment.razorpay_payment_id}
+
+
+@app.post("/api/billing/claim")
+def billing_claim(payment: PaymentClaimRequest, current_user: dict[str, str | None] = Depends(get_current_user)) -> dict[str, Any]:
+    """Claim a captured Razorpay payment made through the public payment page."""
+    user_id = str(current_user["id"])
+    try:
+        claim_limiter.check(user_id, per_minute=0, per_hour=5, per_day=0)
+    except RateLimitExceeded as exc:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many payment claim attempts. Please try again in an hour.",
+            headers={"Retry-After": str(exc.retry_after)},
+        ) from exc
+    if re.fullmatch(r"pay_[A-Za-z0-9]{10,30}", payment.payment_id) is None:
+        raise HTTPException(status_code=400, detail="Payment ID must start with pay_ and contain 10 to 30 letters or numbers.")
+    if not billing.settings()["enabled"]:
+        raise HTTPException(status_code=503, detail="Payments are not set up on this server yet.")
+    try:
+        payment_data = billing.fetch_payment(payment.payment_id)
+    except BillingError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    if payment_data.get("status") != "captured" or payment_data.get("currency") != "INR":
+        raise HTTPException(status_code=400, detail="This payment is not complete yet.")
+    try:
+        created_at = float(payment_data.get("created_at"))
+    except (TypeError, ValueError):
+        created_at = 0
+    now = time.time()
+    if created_at < now - 7 * 86400 or created_at > now:
+        raise HTTPException(status_code=400, detail="This payment is older than 7 days.")
+    account_email = str(payment_data.get("email") or "").strip().lower()
+    user_email = str(current_user.get("email") or "").strip().lower()
+    if not account_email or account_email != user_email:
+        raise HTTPException(
+            status_code=403,
+            detail="This payment was made with a different email. Pay again using your account email, or contact the admin.",
+        )
+    try:
+        plan = billing.plan_for_amount(payment_data.get("amount"))
+    except BillingError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    amount = int(payment_data["amount"])
+    try:
+        until = _grant_paid_pro(
+            user_id,
+            payment.payment_id,
+            str(payment_data.get("order_id") or ""),
+            amount,
+            plan["days"],
+            plan["id"],
+            raise_on_duplicate=True,
+        )
+    except BillingError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Payment %s claimed but Pro could not be saved.", payment.payment_id)
+        raise HTTPException(status_code=502, detail="Your payment went through but Pro could not be saved yet. Contact the admin with your payment id.") from exc
+    return {"plan": PRO, "pro_until": until, "days": plan["days"]}
 
 
 @app.post("/api/billing/webhook")
