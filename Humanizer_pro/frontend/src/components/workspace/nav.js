@@ -7,7 +7,7 @@ export const NAV_GROUPS = [
     label: 'Check',
     items: [
       { id: 'analyze', label: 'Analyze & Humanize', icon: ScanText, usage: ['analyze', 'humanize'] },
-      { id: 'report', label: 'Paper Report', icon: FileSearch, usage: ['paper-report'], badge: 'New' },
+      { id: 'report', label: 'Plagiarism & paper report', icon: FileSearch, usage: ['paper-report'], badge: 'New' },
       { id: 'format', label: 'Format Check', icon: ClipboardCheck, usage: ['format-check'] },
       { id: 'writing', label: 'Writing & grammar', icon: PenLine, usage: ['writing', 'grammar'] },
       { id: 'citations', label: 'Citations', icon: BookMarked, usage: ['reference-check'] },

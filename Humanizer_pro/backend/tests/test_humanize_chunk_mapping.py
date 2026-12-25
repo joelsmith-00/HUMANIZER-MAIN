@@ -61,6 +61,29 @@ class HumanizeChunkMappingTests(unittest.TestCase):
         main._gemini_rewrites = self.original_rewrites
         main._record_document_history = self.original_history
 
+    def test_conference_rewrite_preserves_front_matter_references_and_styled_runs(self):
+        doc = Document()
+        doc.add_paragraph("Original Paper Title")
+        doc.add_heading("I. Introduction")
+        doc.add_paragraph("Original prose discusses the results of the pilot study [2].")
+        styled = doc.add_paragraph("Original measurement with subscript ")
+        styled.add_run("i").font.subscript = True
+        doc.add_paragraph("II. References")
+        doc.add_paragraph("[2] Original cited paper about the same pilot study.")
+        buffer = io.BytesIO()
+        doc.save(buffer)
+        buffer.seek(0)
+        response = main._humanize_sync(
+            file=UploadFile(filename="paper.docx", file=buffer), style="academic",
+            target_paragraphs=None, scope="all", intensity="light", output_format="same",
+            doc_type="conference_paper", current_user={"id": "test-user"},
+        )
+        revised = Document(io.BytesIO(read_response(response)))
+        expected = [p.text for p in doc.paragraphs]
+        expected[2] = expected[2].replace("Original", "Rewritten")
+        self.assertEqual([p.text for p in revised.paragraphs], expected)
+        self.assertTrue(revised.paragraphs[3].runs[-1].font.subscript)
+
     def test_txt_docx_and_pdf_map_source_index_for_both_scopes(self):
         docx_buffer = io.BytesIO()
         document = Document()

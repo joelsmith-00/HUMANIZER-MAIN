@@ -48,9 +48,9 @@ function Section({ title, icon: Icon, children, count }) {
   )
 }
 
-export default function PaperReportScreen({ apiFetch }) {
-  const [paper, setPaper] = useState(null)
-  const [sources, setSources] = useState([])
+export default function PaperReportScreen({ apiFetch, initialInputs, onReviewMatches, rewriteBusy }) {
+  const [paper, setPaper] = useState(initialInputs?.paper || null)
+  const [sources, setSources] = useState(initialInputs?.sources || [])
   const [publisherFormat, setPublisherFormat] = useState('ieee')
   const [maxPages, setMaxPages] = useState(6)
   const [verifyRefs, setVerifyRefs] = useState(true)
@@ -102,13 +102,14 @@ export default function PaperReportScreen({ apiFetch }) {
       <Toast message={error} onDismiss={() => setError('')} />
       <div className="mb-7 max-w-3xl">
         <p className="eyebrow"><span className="eyebrow-line" /> Integrity report</p>
-        <h1 className="page-title">See where your paper needs attention.</h1>
-        <p className="page-intro">One report that shows which parts read as AI-like, which sentences match your sources without credit, and what to fix in the format, writing and references. You get a neat PDF with a highlighted copy of your paper. Nothing in your paper is changed: you decide what to rewrite.</p>
+        <h1 className="page-title">Check your conference paper for plagiarism.</h1>
+        <p className="page-intro">One report that shows which parts read as AI-like, which sentences match your sources without credit, and what to fix in the format, writing and references. You get a neat PDF with a highlighted copy of your paper. Choose whether to revise paragraphs with source matches after reviewing the report.</p>
       </div>
 
       <Card elevated className="space-y-5 p-5 sm:p-7">
-        <FilePicker accept={['.docx', '.pdf', '.txt']} files={paper} hint="Your paper: .docx, .pdf or .txt" label="Your paper" onChange={(next) => { setPaper(next); setReport(null) }} onError={setError} />
-        <FilePicker accept={['.docx', '.pdf', '.txt']} files={sources} hint="Optional: papers and articles you read or used (up to 10)" label="Sources to compare against (for the plagiarism check)" multiple onChange={setSources} onError={setError} />
+        <fieldset className="space-y-5" disabled={Boolean(busy)}>
+        <FilePicker accept={['.docx', '.pdf', '.txt']} files={paper} hint="Your paper: .docx, .pdf or .txt" label="Your paper" onChange={(next) => { if (!busy) { setPaper(next); setReport(null) } }} onError={setError} />
+        <FilePicker accept={['.docx', '.pdf', '.txt']} files={sources} hint="Optional: papers and articles you read or used (up to 10)" label="Sources to compare against (for the plagiarism check)" multiple onChange={(next) => { if (!busy) { setSources(next); setReport(null) } }} onError={setError} />
         <p className="-mt-2 text-xs leading-5 text-subtle">The similarity check compares your paper only with the sources you upload here. It does not search the internet or other students' work, so a low score does not prove a paper is original.</p>
         <div className="grid gap-4 border-t border-line pt-5 md:grid-cols-[minmax(0,1fr)_9rem_minmax(0,1fr)_auto] md:items-end">
           <fieldset>
@@ -129,6 +130,7 @@ export default function PaperReportScreen({ apiFetch }) {
           </label>
           <Button disabled={!paper || Boolean(busy) || !(maxPages >= 1 && maxPages <= 50)} loading={busy === 'check'} onClick={run} variant="primary"><FileSearch size={16} />Create report</Button>
         </div>
+        </fieldset>
       </Card>
 
       {busy === 'check' && <p className="mt-5 text-center text-sm text-muted">Reading every paragraph. Long papers can take a minute.</p>}
@@ -137,7 +139,7 @@ export default function PaperReportScreen({ apiFetch }) {
         <div className="mt-6 space-y-5">
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
             <Stat className={tone(report.ai.ai_like_percent, 20, 40)} hint={`${report.ai.mixed_percent}% more is mixed`} label="AI-like writing" suffix="%" value={report.ai.ai_like_percent} />
-            <Stat className={similarity ? tone(similarity.similarity_percent, 10, 25) : 'text-muted'} hint={similarity ? `${similarity.credited_percent}% of matches are quoted or cited` : 'Upload sources to check'} label="Matches sources" suffix={similarity ? '%' : ''} value={similarity ? similarity.similarity_percent : 'N/A'} />
+            <Stat className={similarity ? tone(similarity.similarity_percent, 10, 25) : 'text-muted'} hint={similarity ? `${similarity.credited_percent}% of body words occur in quoted or cited matches` : 'Upload sources to check'} label="Uncredited similarity" suffix={similarity ? '%' : ''} value={similarity ? similarity.similarity_percent : 'N/A'} />
             <Stat className={report.format.score >= 85 ? 'text-success' : report.format.score >= 60 ? 'text-warning' : 'text-danger'} hint={`${report.format.summary.fail} to fix, ${report.format.summary.warn} to check`} label="Format score" suffix="/100" value={report.format.score} />
             <Stat className="text-copy" hint={report.references ? `${report.references.filter((r) => r.status === 'verified').length} verified on Crossref` : 'Crossref check was off'} label="References" value={report.references ? report.references.length : report.format.stats?.reference_count ?? 'N/A'} />
           </div>
@@ -199,14 +201,15 @@ export default function PaperReportScreen({ apiFetch }) {
           {uncredited.length > 0 && (
             <Section count={plural(uncredited.length, 'sentence')} icon={Quote} title="Sentences that match a source without credit">
               <div className="space-y-3">
-                {uncredited.slice(0, 15).map((match, index) => (
+                {uncredited.map((match, index) => (
                   <div className="grid gap-2 rounded-control border border-danger/25 bg-danger/[0.05] p-3 md:grid-cols-2" key={`${match.paragraph_index}-${index}`}>
                     <div><p className="mb-1 text-xs font-semibold text-danger">Your paper · {match.score}% {match.type}</p><p className="text-sm leading-6 text-copy/90">{match.text}</p></div>
                     <div><p className="mb-1 truncate text-xs font-semibold text-muted">{match.source_name}</p><p className="text-sm leading-6 text-muted">{match.source_text}</p></div>
                   </div>
                 ))}
               </div>
-              <p className="mt-3 text-xs leading-5 text-subtle">Put copied words in quotation marks with a citation, or explain the idea in your own words and cite the source.</p>
+              <p className="mt-3 text-xs leading-5 text-subtle">Put copied words in quotation marks with a citation, or explain the idea in your own words and cite the source. Review citations again after rewriting.</p>
+              <Button disabled={Boolean(busy) || rewriteBusy} onClick={() => onReviewMatches(paper, sources, uncredited)} variant="primary">Revise matching paragraphs</Button>
             </Section>
           )}
 

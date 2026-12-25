@@ -34,7 +34,7 @@ from pdf_layout import apply_rewrites, extract_blocks, _rewriteable_text
 from llm import get_router
 from citations import CitationLookupError, lookup_doi, verify_references
 from format_checker import check_paper
-from paper_report import ai_summary, assign_sections, build_report_pdf, next_steps
+from paper_report import ai_summary, assign_sections, build_report_pdf, is_heading, next_steps
 from similarity import check_similarity
 from writing_checks import abstract_check, consistency, figure_table_mentions, grammar_check, missing_citations, readability
 from docx_reformat import ReformatError, parse_paper_docx
@@ -1232,6 +1232,22 @@ def _humanize_paper_sections(sections: list[dict[str, str]], style: str) -> None
 _add_paper_image = add_paper_image
 _add_full_width_paper_section = add_front_matter_section
 _build_paper_docx = build_paper_docx
+
+
+def _plain_prose_paragraph(paragraph) -> bool:
+    """Only replace plain text runs that share formatting. Preserve fields, math and drawings."""
+    from docx.oxml.ns import qn
+
+    if any(child.tag not in {qn("w:pPr"), qn("w:r")} for child in paragraph._p):
+        return False
+    formatting = set()
+    for run in paragraph.runs:
+        if any(child.tag not in {qn("w:rPr"), qn("w:t")} for child in run._r):
+            return False
+        if run.text:
+            properties = run._r.rPr
+            formatting.add(str(properties.xml) if properties is not None else "")
+    return len(formatting) == 1
 
 
 def _apply_paragraph_text(paragraph, text: str) -> None:
@@ -2503,6 +2519,16 @@ def _humanize_sync(
         if not paragraph.get("is_heading", False)
         and paragraph.get("rewritable", True)
     }
+    if doc_type == "conference_paper":
+        sections = assign_sections(source_paragraphs)
+        for paragraph, section in zip(source_paragraphs, sections):
+            index = paragraph["index"]
+            if section.lower() in _NON_BODY_SECTIONS | {"reference", "keywords"} or is_heading(paragraph):
+                eligible_indices.discard(index)
+            elif document is not None and not _plain_prose_paragraph(document.paragraphs[index]):
+                eligible_indices.discard(index)
+        if not eligible_indices:
+            raise HTTPException(status_code=422, detail="No editable conference-paper prose was found.")
     if scope == "selected":
         selected_source_indices = {
             int(chunk_by_index[index]["source_index"])
@@ -2529,6 +2555,8 @@ def _humanize_sync(
             if int(result["source_index"]) in eligible_indices
         }
 
+    if doc_type == "conference_paper" and not active_indices:
+        raise HTTPException(status_code=422, detail="The selection contains no editable conference-paper prose.")
     pass_limit = {"light": 1, "standard": 2, "thorough": 3}[intensity]
     passes_used = 0
     original_chunk_texts = {index: str(chunk["text"]) for index, chunk in chunk_by_index.items()}
@@ -2585,10 +2613,9 @@ def _humanize_sync(
             chunk for chunk in chunk_by_index.values()
             if int(chunk["source_index"]) == source_index
         ]
-        if any(int(chunk["index"]) in active_indices for chunk in rewritten_chunks):
-            source_paragraph["text"] = " ".join(str(chunk["text"]) for chunk in rewritten_chunks)
-        elif rewritten_chunks:
-            source_paragraph["text"] = " ".join(str(chunk["text"]) for chunk in rewritten_chunks)
+        if not any(chunk["index"] in rewritten_indices_all for chunk in rewritten_chunks):
+            continue
+        source_paragraph["text"] = " ".join(str(chunk["text"]) for chunk in rewritten_chunks)
         if extension == ".docx" and source_paragraph["text"] != document.paragraphs[source_index].text:
             _apply_paragraph_text(document.paragraphs[source_index], str(source_paragraph["text"]))
 
@@ -2634,7 +2661,8 @@ def _humanize_sync(
                     rejection_log=skipped_reasons,
                 )
                 if retry_rewrites:
-                    retry_bytes, retry_report = apply_rewrites(pdf_bytes or b"", retry_rewrites)
+                    combined = {index: _rewriteable_text(chunk_by_index[index]) for index in rewritten_indices_all}
+                    retry_bytes, retry_report = apply_rewrites(pdf_bytes or b"", {**combined, **retry_rewrites})
                     if retry_report["rewritten"]:
                         output_bytes = retry_bytes
                         rewritten_indices_all = set(retry_report["rewritten"])
@@ -2653,10 +2681,14 @@ def _humanize_sync(
         except Exception as exc:
             logger.exception("In-place PDF rewrite failed (%s): %s", type(exc).__name__, exc)
             output_bytes = b""
+            if doc_type == "conference_paper" and output_format == "same":
+                raise HTTPException(status_code=422, detail="Unable to preserve the PDF layout. Try the editable Word manuscript.") from exc
             output_fallback = "In-place PDF editing failed; returned DOCX."
             requested_output = "docx"
     else:
         output_bytes = b""
+    if doc_type == "conference_paper" and not rewritten_indices_all:
+        raise HTTPException(status_code=422, detail="No revised text could fit the original layout. Try the editable Word manuscript.")
     output = io.BytesIO()
     if requested_output == "txt":
         if extension == ".docx":
