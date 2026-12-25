@@ -90,6 +90,8 @@ function WorkspaceApp() {
   const [analysis, setAnalysis] = useState(null)
   const [selectedIndices, setSelectedIndices] = useState(new Set())
   const [style, setStyle] = useState('academic')
+  const [paperMode, setPaperMode] = useState(false)
+  const [reportInputs, setReportInputs] = useState(null)
   const [scope, setScope] = useState('flagged')
   const [intensity, setIntensity] = useState('standard')
   const [busy, setBusy] = useState('')
@@ -148,13 +150,13 @@ function WorkspaceApp() {
     }
   }
 
-  async function analyzeDocument() {
-    if (!file) return
+  async function analyzeDocument(sourceFile, conference = false, matchedSources = null) {
+    if (!sourceFile) return
     setError('')
     setSuccessMessage('')
     setBusy('analysis')
     const formData = new FormData()
-    formData.append('file', file)
+    formData.append('file', sourceFile)
     try {
       const response = await apiFetch('/api/analyze', {
         method: 'POST',
@@ -167,9 +169,10 @@ function WorkspaceApp() {
       }
 
       setAnalysis(payload)
-      setStyle(payload.document_type === 'business_report' ? 'formal' : 'academic')
-      setSelectedIndices(new Set(payload.paragraphs.filter((paragraph) => Number(paragraph.ai_likelihood) >= 40).map((paragraph) => paragraph.index)))
-      setScope(payload.flagged_paragraph_count > 0 ? 'flagged' : 'all')
+      setPaperMode(conference)
+      setStyle(!conference && payload.document_type === 'business_report' ? 'formal' : 'academic')
+      setSelectedIndices(new Set(payload.paragraphs.filter((paragraph) => matchedSources ? matchedSources.has(paragraph.source_index) : Number(paragraph.ai_likelihood) >= 40).map((paragraph) => paragraph.index)))
+      setScope(matchedSources ? 'selected' : conference ? 'all' : payload.flagged_paragraph_count > 0 ? 'flagged' : 'all')
       setIntensity('standard')
       setStage('review')
       setSuccessMessage('Document analysis complete.')
@@ -197,7 +200,7 @@ function WorkspaceApp() {
     const formData = new FormData()
     formData.append('file', sourceFile)
     formData.append('style', style)
-    if (baseline?.document_type) formData.append('doc_type', baseline.document_type)
+    if (paperMode || baseline?.document_type) formData.append('doc_type', paperMode ? 'conference_paper' : baseline.document_type)
     formData.append('scope', requestedScope)
     formData.append('intensity', requestedIntensity)
     if (requestedScope === 'selected') formData.append('target_paragraphs', JSON.stringify([...requestedIndices]))
@@ -289,7 +292,17 @@ function WorkspaceApp() {
     })
   }
 
+  function reviewMatches(paper, sources, matches) {
+    resetFlow()
+    setReportInputs({ paper, sources })
+    setFile(paper)
+    setWorkspaceTab('analyze')
+    analyzeDocument(paper, true, new Set(matches.map((match) => match.paragraph_index)))
+  }
+
   function resetFlow() {
+    setReportInputs(null)
+    setPaperMode(false)
     setStage('upload')
     setFile(null)
     setInputKey((key) => key + 1)
@@ -370,7 +383,7 @@ function WorkspaceApp() {
             {workspaceTab === 'paper' && <GeneratePaperScreen apiFetch={apiFetch} onDownload={downloadGeneratedPaper} onError={setError} />}
             {workspaceTab === 'history' && <HistoryScreen apiFetch={apiFetch} onNavigate={setWorkspaceTab} />}
             {workspaceTab === 'format' && <FormatCheckScreen apiFetch={apiFetch} />}
-            {workspaceTab === 'report' && <PaperReportScreen apiFetch={apiFetch} />}
+            {workspaceTab === 'report' && <PaperReportScreen apiFetch={apiFetch} initialInputs={reportInputs} onReviewMatches={reviewMatches} rewriteBusy={Boolean(busy)} />}
             {TOOL_PAGES[workspaceTab] && <ToolPage apiFetch={apiFetch} component={TOOL_PAGES[workspaceTab].component} intro={TOOL_PAGES[workspaceTab].intro} key={workspaceTab} />}
             {workspaceTab === 'admin' && isAdmin && <AdminScreen apiFetch={apiFetch} />}
             {workspaceTab === 'analyze' && <>
@@ -379,13 +392,14 @@ function WorkspaceApp() {
                 <div className="mb-7 max-w-2xl">
                   <p className="eyebrow"><span className="eyebrow-line" /> Private writing analysis</p>
                   <h1 className="page-title">Bring your document into focus.</h1>
-                  <p className="page-intro">Review paragraph-level signals, understand what stands out, and choose exactly what to refine.</p>
+                  <p className="page-intro">Upload a Word document, text-based PDF or text file. Choose Humanize conference paper to review an academic rewrite of the paper’s prose and download it in the original file type.</p>
                 </div>
                 <div className="upload-panel">
                   <UploadZone file={file} inputKey={inputKey} onError={setError} onFile={setFile} />
                   <div className="mt-5 flex flex-col-reverse items-center justify-between gap-4 border-t border-line pt-5 sm:flex-row">
                     <span className="flex items-center gap-2 text-xs text-muted"><ShieldCheck size={15} className="text-accent" /> Original file remains unchanged</span>
-                    <Button className="w-full sm:w-auto" disabled={!file} loading={busy === 'analysis'} onClick={analyzeDocument} variant="primary">Analyze document</Button>
+                    <Button className="w-full sm:w-auto" disabled={!file} loading={busy === 'analysis'} onClick={() => analyzeDocument(file)} variant="primary">Analyze document</Button>
+                    <Button disabled={!file || Boolean(busy)} onClick={() => analyzeDocument(file, true)} variant="primary">Humanize conference paper</Button>
                   </div>
                 </div>
                 <p className="mx-auto mt-5 flex max-w-xl items-start justify-center gap-2 text-center text-[11px] leading-5 text-subtle"><span className="text-accent">i</span> Scores are approximate estimates, not certified AI detection.</p>
@@ -418,6 +432,10 @@ function WorkspaceApp() {
                 downloadName={downloadName}
                 onDownload={() => resultBlob && triggerDownload(resultBlob, downloadName)}
                 onStartOver={resetFlow}
+                onCheckSimilarity={() => {
+                  setReportInputs({ paper: new File([resultBlob], downloadName, { type: resultBlob.type }), sources: reportInputs?.sources || [] })
+                  setWorkspaceTab('report')
+                }}
                 onRunAgain={() => humanizeDocument(new File([resultBlob], downloadName, { type: resultBlob.type }), afterAnalysis)}
                 onRetrySkipped={() => humanizeDocument(new File([resultBlob], downloadName, { type: resultBlob.type }), afterAnalysis, 'selected', new Set(skippedIndices.map(Number)), 'light')}
                 onDownloadReport={(format) => downloadReport({ before: analysis, after: afterAnalysis }, format, `comparison_report.${format}`)}

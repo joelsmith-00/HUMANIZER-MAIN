@@ -70,10 +70,12 @@ def assign_sections(paragraphs: list[dict[str, Any]]) -> list[str]:
         is_heading = bool(paragraph.get("is_heading")) or (
             len(text.split()) <= 8 and _HEADING_NUMBER.match(text) is not None and not text.endswith(".")
         )
-        if position == 0 and key not in {"abstract", "keywords"}:
+        if position == 0 and not key and not text.endswith((".", "?", "!")):
             current = "Title"
         elif key in {"abstract", "keywords"}:
             current = "Abstract" if key == "abstract" else "Keywords"
+        elif key == "references":
+            current = "References"
         elif key or is_heading:
             current = _HEADING_NUMBER.sub("", text).strip().rstrip(":") or text
         names.append(current)
